@@ -1,0 +1,870 @@
+/*
+ * Etec Lauro Gomes - Totem de chamada biometrica
+ * Hardware: Arduino Uno + sensor AS608/compativel + LCD I2C 16x2 + buzzer D8
+/*
+
+#include <Wire.h>
+
+#include <LiquidCrystal_I2C.h>
+
+#include <SoftwareSerial.h>
+
+#include <Adafruit_Fingerprint.h>
+// ------------------------------ CONFIG ------------------------------
+namespace Config
+
+{
+const uint32_t USB_BAUD = 115200;
+
+const uint32_t SENSOR_BAUD = 57600;
+
+const uint8_t SENSOR_RX_PIN = 2;
+
+const uint8_t SENSOR_TX_PIN = 3;
+
+const uint8_t BUZZER_PIN = 8;
+
+const uint8_t LCD_COLUMNS = 16;
+
+const uint8_t LCD_ROWS = 2;
+
+const uint8_t LCD_ADDRESS_PRIMARY = 0x27;
+
+const uint8_t LCD_ADDRESS_ALTERNATE = 0x3F;
+
+const uint16_t MAX_SENSOR_ID = 200;
+
+const uint16_t FINGER_POLL_MS = 80;
+ const uint16_t RELEASE_POLL_MS = 100;
+  const uint16_t RELEASE_GUARD_MS = 180;
+  const uint32_t CAPTURE_TIMEOUT_MS = 20000;
+  const uint32_t REMOVE_TIMEOUT_MS = 8000;
+  const uint32_t FEEDBACK_DEFAULT_MS = 2300;
+  const uint8_t SERIAL_BUFFER_SIZE = 100;
+  const bool PASSIVE_BUZZER = true;
+}
+
+// ------------------------------ HARDWARE ------------------------------
+SoftwareSerial sensorSerial(Config::SENSOR_RX_PIN, Config::SENSOR_TX_PIN);
+Adafruit_Fingerprint fingerprint(&sensorSerial);
+
+LiquidCrystal_I2C lcdPrimary(
+  Config::LCD_ADDRESS_PRIMARY, Config::LCD_COLUMNS, Config::LCD_ROWS
+);
+LiquidCrystal_I2C lcdAlternate(
+  Config::LCD_ADDRESS_ALTERNATE, Config::LCD_COLUMNS, Config::LCD_ROWS
+);
+LiquidCrystal_I2C *lcd = NULL;
+
+// ------------------------------ STATE ------------------------------
+char serialBuffer[Config::SERIAL_BUFFER_SIZE];
+uint8_t serialLength = 0;
+
+bool sensorReady = false;
+bool listeningEnabled = false;
+bool sessionPaused = false;
+bool scanRequested = false;
+bool waitingForFingerRemoval = false;
+
+uint16_t sensorCapacity = Config::MAX_SENSOR_ID;
+unsigned long lastFingerPoll = 0;
+unsigned long lastReleasePoll = 0;
+unsigned long releaseGuardUntil = 0;
+unsigned long feedbackExpiresAt = 0;
+
+String currentLine1;
+String currentLine2;
+
+// ------------------------------ LCD ------------------------------
+String fitLine(const String &value) 
+{
+  String clean = value;
+  clean.replace('\r', ' ');
+  clean.replace('\n', ' ');
+  clean.replace('|', '/');
+  clean.trim();
+  if (clean.length() > Config::LCD_COLUMNS)
+ {
+    clean.remove(Config::LCD_COLUMNS);
+  }
+  return clean;
+}
+
+void writeLcdLine(uint8_t row, const String &text) 
+{
+  if (lcd == NULL || row >= Config::LCD_ROWS) 
+{
+    return;
+  }
+
+  String line = fitLine(text);
+  lcd->setCursor(0, row);
+  lcd->print(line);
+
+  for (uint8_t index = line.length(); index < Config::LCD_COLUMNS; index++)
+ {
+    lcd->print(' ');
+  }
+}
+
+void showScreen(const String &line1, const String &line2)
+ {
+  if (lcd == NULL) 
+{
+    return;
+  }
+
+  String safeLine1 = fitLine(line1);
+  String safeLine2 = fitLine(line2);
+  if (safeLine1 == currentLine1 && safeLine2 == currentLine2)
+ {
+    return;
+  }
+
+  currentLine1 = safeLine1;
+  currentLine2 = safeLine2;
+  writeLcdLine(0, currentLine1);
+  writeLcdLine(1, currentLine2);
+}
+
+bool initializeLcdAt(uint8_t address, LiquidCrystal_I2C *candidate) 
+{
+  Wire.beginTransmission(address);
+  if (Wire.endTransmission() != 0) {
+    return false;
+  }
+
+  lcd = candidate;
+  lcd->init();
+  lcd->backlight();
+  showScreen(F("ETEC LAURO GOMES"), F("Iniciando totem"));
+  return true;
+}
+
+bool initializeLcd() 
+{
+  if (initializeLcdAt(Config::LCD_ADDRESS_PRIMARY, &lcdPrimary))
+ {
+    return true;
+  }
+  if (initializeLcdAt(Config::LCD_ADDRESS_ALTERNATE, &lcdAlternate)) 
+{
+    return true;
+  }
+
+  lcd = NULL;
+  return false;
+}
+
+void showOperationalScreen() 
+{
+  feedbackExpiresAt = 0;
+
+  if (!sensorReady) 
+{
+    showScreen(F("LEITOR OFFLINE"), F("Verifique os fios"));
+    return;
+  }
+  if (sessionPaused) 
+{
+    showScreen(F("AULA EM PAUSA"), F("Leitura parada"));
+    return;
+  }
+  if (listeningEnabled) 
+{
+    showScreen(F("AULA EM ANDAMENTO"), F("Aproxime o dedo"));
+    return;
+  }
+  if (scanRequested)
+ {
+    showScreen(F("IDENTIFICACAO"), F("Toque o leitor"));
+    return;
+  }
+  showScreen(F("SISTEMA PRONTO"), F("Aguardando aula"));
+}
+
+void showTemporaryFeedback(const String &kind, const String &message) 
+{
+  String title;
+  uint16_t duration = Config::FEEDBACK_DEFAULT_MS;
+
+  if (kind == F("OK"))
+ {
+    title = F("PRESENCA OK");
+    duration = 2500;
+  }
+ else if (kind == F("WARN")) 
+{
+    title = F("ATENCAO");
+    duration = 2600;
+  }
+ else if (kind == F("ERROR"))
+ {
+    title = F("ERRO NO TOTEM");
+    duration = 3500;
+  } 
+else
+ {
+    title = F("ETEC LAURO GOMES");
+  }
+
+  showScreen(title, message);
+  feedbackExpiresAt = millis() + duration;
+}
+
+void refreshFeedbackTimeout() 
+{
+  if (feedbackExpiresAt == 0)
+ {
+    return;
+  }
+  if ((long)(millis() - feedbackExpiresAt) >= 0) 
+{
+    showOperationalScreen();
+  }
+}
+
+// ------------------------------ BUZZER ------------------------------
+void buzzerTone(uint16_t frequency, uint16_t durationMs) 
+{
+  if (Config::PASSIVE_BUZZER) 
+{
+    tone(Config::BUZZER_PIN, frequency, durationMs);
+  }
+ else
+ {
+    digitalWrite(Config::BUZZER_PIN, HIGH);
+    delay(durationMs);
+    digitalWrite(Config::BUZZER_PIN, LOW);
+  }
+}
+
+void playReadySound() 
+{
+  buzzerTone(1450, 70);
+}
+
+void playSuccessSound()
+ {
+  buzzerTone(1750, 75);
+  delay(95);
+  buzzerTone(2250, 115);
+}
+
+void playErrorSound() 
+{
+  buzzerTone(420, 150);
+  delay(175);
+  buzzerTone(300, 180);
+}
+
+// ------------------------------ SENSOR ------------------------------
+bool initializeSensor() 
+{
+  sensorSerial.begin(Config::SENSOR_BAUD);
+  fingerprint.begin(Config::SENSOR_BAUD);
+  delay(250);
+
+  if (!fingerprint.verifyPassword()) 
+{
+    sensorReady = false;
+    return false;
+  }
+
+  sensorReady = true;
+  if (fingerprint.getParameters() == FINGERPRINT_OK && fingerprint.capacity > 0) {
+    sensorCapacity = min(
+      Config::MAX_SENSOR_ID,
+      (uint16_t)fingerprint.capacity
+    );
+  }
+  return true;
+}
+
+bool parseSensorId(const String &rawValue, uint16_t &id)
+ {
+  if (rawValue.length() == 0) 
+{
+    return false;
+  }
+
+  for (uint16_t index = 0; index < rawValue.length(); index++) 
+{
+    if (!isDigit(rawValue.charAt(index))) 
+{
+      return false;
+    }
+  }
+
+  long parsed = rawValue.toInt();
+  if (parsed < 1 || parsed > Config::MAX_SENSOR_ID || parsed > sensorCapacity)
+ {
+    return false;
+  }
+
+  id = (uint16_t)parsed;
+  return true;
+}
+
+uint8_t captureFingerImage(uint32_t timeoutMs) 
+{
+  unsigned long startedAt = millis();
+  while (millis() - startedAt < timeoutMs)
+ {
+    uint8_t result = fingerprint.getImage();
+    if (result == FINGERPRINT_OK) {
+      return result;
+    }
+    if (result != FINGERPRINT_NOFINGER && result != FINGERPRINT_PACKETRECIEVEERR)
+ {
+      return result;
+    }
+    delay(55);
+  }
+  return 0xFE;
+}
+
+bool waitForFingerRemoval(uint32_t timeoutMs) 
+{
+  unsigned long startedAt = millis();
+  while (millis() - startedAt < timeoutMs) {
+    if (fingerprint.getImage() == FINGERPRINT_NOFINGER) {
+      return true;
+    }
+    delay(70);
+  }
+  return false;
+}
+
+void resetReadState()
+ {
+  scanRequested = false;
+  waitingForFingerRemoval = false;
+  releaseGuardUntil = 0;
+}
+
+void stopFingerprintReading() 
+{
+  listeningEnabled = false;
+  resetReadState();
+}
+
+// ------------------------------ ENROLL ------------------------------
+void reportEnrollmentFailure(const String &reason, const String &line2)
+ {
+  Serial.print(F("ENROLL_FAIL|"));
+  Serial.println(reason);
+  showTemporaryFeedback(F("ERROR"), line2);
+  playErrorSound();
+}
+
+void enrollFingerprint(uint16_t id) 
+{
+  if (!sensorReady) 
+{
+    reportEnrollmentFailure(F("Leitor biometrico indisponivel"), F("Leitor offline"));
+    return;
+  }
+
+  bool resumeListening = listeningEnabled;
+  stopFingerprintReading();
+  showScreen(F("NOVO CADASTRO"), F("Toque o sensor"));
+  playReadySound();
+  Serial.println(F("ENROLL_STAGE|1|Aguardando primeiro toque"));
+
+  uint8_t result = captureFingerImage(Config::CAPTURE_TIMEOUT_MS);
+  if (result == 0xFE)
+ {
+    reportEnrollmentFailure(F("Tempo esgotado na primeira leitura"), F("Tempo esgotado"));
+    listeningEnabled = resumeListening;
+    showOperationalScreen();
+    return;
+  }
+  if (result != FINGERPRINT_OK || fingerprint.image2Tz(1) != FINGERPRINT_OK) {
+    reportEnrollmentFailure(F("Falha ao processar primeira leitura"), F("Leia novamente"));
+    waitForFingerRemoval(Config::REMOVE_TIMEOUT_MS);
+    listeningEnabled = resumeListening;
+    showOperationalScreen();
+    return;
+  }
+
+  showScreen(F("LEITURA 1 OK"), F("Retire o dedo"));
+  playReadySound();
+  Serial.println(F("ENROLL_STAGE|REMOVE|Retire o dedo"));
+  if (!waitForFingerRemoval(Config::REMOVE_TIMEOUT_MS))
+ {
+    reportEnrollmentFailure(F("Dedo nao retirado"), F("Retire o dedo"));
+    listeningEnabled = resumeListening;
+    showOperationalScreen();
+    return;
+  }
+  delay(300);
+
+  showScreen(F("MESMO DEDO"), F("Toque novamente"));
+  playReadySound();
+  Serial.println(F("ENROLL_STAGE|2|Aguardando segundo toque"));
+  result = captureFingerImage(Config::CAPTURE_TIMEOUT_MS);
+  if (result == 0xFE)
+ {
+    reportEnrollmentFailure(F("Tempo esgotado na segunda leitura"), F("Tempo esgotado"));
+    listeningEnabled = resumeListening;
+    showOperationalScreen();
+    return;
+  }
+  if (result != FINGERPRINT_OK || fingerprint.image2Tz(2) != FINGERPRINT_OK) {
+    reportEnrollmentFailure(F("Falha ao processar segunda leitura"), F("Leia novamente"));
+    waitForFingerRemoval(Config::REMOVE_TIMEOUT_MS);
+    listeningEnabled = resumeListening;
+    showOperationalScreen();
+    return;
+  }
+
+  result = fingerprint.createModel();
+  if (result != FINGERPRINT_OK)
+ {
+    reportEnrollmentFailure(F("As duas leituras nao coincidem"), F("Dedo diferente"));
+    waitForFingerRemoval(Config::REMOVE_TIMEOUT_MS);
+    listeningEnabled = resumeListening;
+    showOperationalScreen();
+    return;
+  }
+
+  result = fingerprint.storeModel(id);
+  if (result == FINGERPRINT_OK)
+ {
+    Serial.print(F("ENROLL_OK|"));
+    Serial.println(id);
+    showTemporaryFeedback(F("OK"), String(F("ID ")) + String(id));
+    playSuccessSound();
+  } 
+else 
+{
+    reportEnrollmentFailure(String(F("Falha ao salvar: ")) + String(result), F("Falha ao salvar"));
+  }
+
+  waitForFingerRemoval(Config::REMOVE_TIMEOUT_MS);
+  listeningEnabled = resumeListening;
+  if (listeningEnabled)
+ {
+    showScreen(F("AULA EM ANDAMENTO"), F("Aproxime o dedo"));
+  }
+}
+
+// ------------------------------ DELETE ------------------------------
+void deleteFingerprint(uint16_t id)
+ {
+  if (!sensorReady)
+ {
+    Serial.println(F("DELETE_FAIL|Leitor biometrico indisponivel"));
+    showTemporaryFeedback(F("ERROR"), F("Leitor offline"));
+    playErrorSound();
+    return;
+  }
+
+  uint8_t result = fingerprint.deleteModel(id);
+  if (result == FINGERPRINT_OK)
+ {
+    Serial.print(F("DELETE_OK|"));
+    Serial.println(id);
+    showTemporaryFeedback(F("OK"), F("Digital removida"));
+    playSuccessSound();
+  } 
+else 
+{
+    Serial.print(F("DELETE_FAIL|"));
+    Serial.println(result);
+    showTemporaryFeedback(F("ERROR"), F("Falha ao remover"));
+    playErrorSound();
+  }
+}
+
+// ------------------------------ SERIAL COMMANDS ------------------------------
+void sendProtocolError(const String &message) 
+{
+  Serial.print(F("ERROR|"));
+  Serial.println(message);
+  showTemporaryFeedback(F("ERROR"), message);
+  playErrorSound();
+}
+
+void handleLcdCommand(const String &command) 
+{
+  int firstSeparator = command.indexOf('|');
+  int secondSeparator = command.indexOf('|', firstSeparator + 1);
+  if (secondSeparator < 0) 
+{
+    sendProtocolError(F("LCD invalido"));
+    return;
+  }
+
+  String line1 = command.substring(firstSeparator + 1, secondSeparator);
+  String line2 = command.substring(secondSeparator + 1);
+  int extraSeparator = line2.indexOf('|');
+  if (extraSeparator >= 0)
+ {
+    line2 = line2.substring(0, extraSeparator);
+  }
+
+  feedbackExpiresAt = 0;
+  showScreen(line1, line2);
+  Serial.println(F("LCD_OK"));
+}
+
+void handleFeedbackCommand(const String &command)
+ {
+  int firstSeparator = command.indexOf('|');
+  int secondSeparator = command.indexOf('|', firstSeparator + 1);
+  if (secondSeparator < 0) {
+    sendProtocolError(F("Feedback invalido"));
+    return;
+  }
+
+  String kind = command.substring(firstSeparator + 1, secondSeparator);
+  String message = command.substring(secondSeparator + 1);
+  showTemporaryFeedback(kind, message);
+  if (kind == F("OK")) 
+{
+    playSuccessSound();
+  } 
+else if (kind == F("WARN") || kind == F("ERROR"))
+ {
+    playErrorSound();
+  } 
+else 
+{
+    playReadySound();
+  }
+  Serial.println(F("FEEDBACK_OK"));
+}
+
+void handleCommand(String command)
+ {
+  command.trim();
+  if (command.length() == 0) 
+{
+    return;
+  }
+
+  if (command == F("PING")) 
+{
+    Serial.println(F("PONG"));
+    return;
+  }
+  if (command == F("STATUS")) 
+{
+    reportDeviceStatus();
+    return;
+  }
+  if (command == F("IDLE"))
+ {
+    sessionPaused = false;
+    stopFingerprintReading();
+    showOperationalScreen();
+    Serial.println(F("IDLE_OK"));
+    return;
+  }
+  if (command == F("PAUSE")) 
+{
+    sessionPaused = true;
+    stopFingerprintReading();
+    feedbackExpiresAt = 0;
+    showOperationalScreen();
+    Serial.println(F("PAUSED"));
+    return;
+  }
+  if (command == F("LISTEN_ON"))
+ {
+    if (!sensorReady) 
+{
+      sendProtocolError(F("Leitor biometrico offline"));
+      return;
+    }
+    sessionPaused = false;
+    listeningEnabled = true;
+    resetReadState();
+    showOperationalScreen();
+    playReadySound();
+    Serial.println(F("LISTENING"));
+    return;
+  }
+  if (command == F("LISTEN_OFF"))
+ {
+    sessionPaused = false;
+    stopFingerprintReading();
+    showScreen(F("CHAMADA ENCERRADA"), F("Registro salvo"));
+    feedbackExpiresAt = millis() + 3500;
+    Serial.println(F("LISTEN_STOPPED"));
+    return;
+  }
+  if (command == F("CANCEL_SCAN")) 
+{
+    resetReadState();
+    showOperationalScreen();
+    Serial.println(F("SCAN_CANCELLED"));
+    return;
+  }
+  if (command == F("SCAN"))
+ {
+    if (!sensorReady) 
+{
+      sendProtocolError(F("Leitor biometrico offline"));
+      return;
+    }
+    scanRequested = true;
+    waitingForFingerRemoval = false;
+    releaseGuardUntil = 0;
+    feedbackExpiresAt = 0;
+    showOperationalScreen();
+    playReadySound();
+    Serial.println(F("SCAN_READY"));
+    return;
+  }
+  if (command == F("CLEAR"))
+ {
+    currentLine1 = "";
+    currentLine2 = "";
+    if (lcd != NULL) {
+      lcd->clear();
+    }
+    Serial.println(F("LCD_OK"));
+    return;
+  }
+  if (command.startsWith(F("LCD|"))) 
+{
+    handleLcdCommand(command);
+    return;
+  }
+  if (command.startsWith(F("FEEDBACK|"))) {
+    handleFeedbackCommand(command);
+    return;
+  }
+  if (command.startsWith(F("ENROLL|"))) 
+{
+    uint16_t id = 0;
+    if (!parseSensorId(command.substring(7), id)) 
+{
+      Serial.println(F("ENROLL_FAIL|ID de cadastro invalido"));
+      showTemporaryFeedback(F("ERROR"), F("ID invalido"));
+      playErrorSound();
+      return;
+    }
+    enrollFingerprint(id);
+    return;
+  }
+  if (command.startsWith(F("DELETE|"))) 
+{
+    uint16_t id = 0;
+    if (!parseSensorId(command.substring(7), id))
+ {
+      Serial.println(F("DELETE_FAIL|ID para exclusao invalido"));
+      showTemporaryFeedback(F("ERROR"), F("ID invalido"));
+      playErrorSound();
+      return;
+    }
+    deleteFingerprint(id);
+    return;
+  }
+
+  sendProtocolError(F("Comando desconhecido"));
+}
+
+void readSerialCommands() 
+{
+  while (Serial.available() > 0) 
+{
+    char incoming = (char)Serial.read();
+    if (incoming == '\r')
+ {
+      continue;
+    }
+    if (incoming == '\n')
+ {
+      serialBuffer[serialLength] = '\0';
+      handleCommand(String(serialBuffer));
+      serialLength = 0;
+      continue;
+    }
+
+    if (serialLength < Config::SERIAL_BUFFER_SIZE - 1) {
+      serialBuffer[serialLength++] = incoming;
+    } 
+else
+ {
+      serialLength = 0;
+      sendProtocolError(F("Comando muito longo"));
+    }
+  }
+}
+
+// ------------------------------ FINGERPRINT SCAN ------------------------------
+void sendUnknownFingerprint() 
+{
+  Serial.println(F("NO_MATCH"));
+  showScreen(F("DIGITAL LIDA"), F("Aguarde resposta"));
+  feedbackExpiresAt = millis() + Config::FEEDBACK_DEFAULT_MS;
+  playReadySound();
+}
+
+void handleFingerFound()
+ {
+  uint8_t result = fingerprint.image2Tz();
+  if (result != FINGERPRINT_OK)
+ {
+    sendUnknownFingerprint();
+  } 
+else
+ {
+    result = fingerprint.fingerSearch();
+    if (result == FINGERPRINT_OK) {
+      Serial.print(F("MATCH|"));
+      Serial.println(fingerprint.fingerID);
+      showScreen(F("DIGITAL LIDA"), F("Aguarde resposta"));
+      feedbackExpiresAt = millis() + 2500;
+      playReadySound();
+    } 
+else
+ {
+      sendUnknownFingerprint();
+    }
+  }
+
+  scanRequested = false;
+  waitingForFingerRemoval = true;
+  lastReleasePoll = millis();
+}
+
+void checkFingerprint() 
+{
+  if (!sensorReady) 
+{
+    return;
+  }
+
+  // Mesmo uma leitura pontual (SCAN) precisa aguardar a retirada do dedo.
+  // Isso evita que uma nova tentativa reutilize a mesma impressão digital.
+  if (waitingForFingerRemoval)
+ {
+    if (millis() - lastReleasePoll >= Config::RELEASE_POLL_MS) 
+{
+      lastReleasePoll = millis();
+      if (fingerprint.getImage() == FINGERPRINT_NOFINGER)
+ {
+        waitingForFingerRemoval = false;
+        releaseGuardUntil = millis() + Config::RELEASE_GUARD_MS;
+        if (feedbackExpiresAt == 0)
+ {
+          showOperationalScreen();
+        }
+      }
+    }
+    return;
+  }
+
+  if (!listeningEnabled && !scanRequested)
+ {
+    return;
+  }
+
+  if (releaseGuardUntil != 0 && (long)(millis() - releaseGuardUntil) < 0) 
+{
+    return;
+  }
+  releaseGuardUntil = 0;
+
+  if (millis() - lastFingerPoll < Config::FINGER_POLL_MS) 
+{
+    return;
+  }
+  lastFingerPoll = millis();
+
+  uint8_t result = fingerprint.getImage();
+  if (result == FINGERPRINT_NOFINGER) 
+{
+    return;
+  }
+  if (result != FINGERPRINT_OK) 
+{
+    if (scanRequested) 
+{
+      Serial.print(F("ERROR|Falha de leitura: "));
+      Serial.println(result);
+      scanRequested = false;
+      playErrorSound();
+    }
+    waitingForFingerRemoval = true;
+    lastReleasePoll = millis();
+    showTemporaryFeedback(F("ERROR"), F("Falha de leitura"));
+    return;
+  }
+
+  handleFingerFound();
+}
+
+// ------------------------------ DEVICE STATUS ------------------------------
+void reportDeviceStatus() 
+{
+  if (sensorReady)
+ {
+    Serial.print(F("READY|LEITOR_OK|CAPACITY|"));
+    Serial.println(sensorCapacity);
+  }
+ else 
+{
+    Serial.println(F("READY|LEITOR_ERRO"));
+  }
+
+  if (lcd != NULL)
+ {
+    Wire.beginTransmission(Config::LCD_ADDRESS_PRIMARY);
+    bool primaryResponds = Wire.endTransmission() == 0;
+    Wire.beginTransmission(Config::LCD_ADDRESS_ALTERNATE);
+    bool alternateResponds = Wire.endTransmission() == 0;
+    if (primaryResponds)
+ {
+      Serial.println(F("DISPLAY|LCD_OK|0x27"));
+    }
+ else if (alternateResponds)
+ {
+      Serial.println(F("DISPLAY|LCD_OK|0x3F"));
+    }
+ else 
+{
+      Serial.println(F("DISPLAY|LCD_ERRO"));
+    }
+  }
+ else
+ {
+    Serial.println(F("DISPLAY|LCD_ERRO"));
+  }
+  Serial.println(F("STATUS_OK"));
+}
+
+// ------------------------------ SETUP / LOOP ------------------------------
+void setup()
+ {
+  pinMode(Config::BUZZER_PIN, OUTPUT);
+  digitalWrite(Config::BUZZER_PIN, LOW);
+
+  Serial.begin(Config::USB_BAUD);
+  Wire.begin();
+  initializeLcd();
+  initializeSensor();
+  reportDeviceStatus();
+  if (sensorReady)
+ {
+    showScreen(F("SISTEMA PRONTO"), F("Aguardando app"));
+    playReadySound();
+  } 
+else
+ {
+    showScreen(F("LEITOR OFFLINE"), F("Confira conexoes"));
+    playErrorSound();
+  }
+}
+void loop()
+ {
+  readSerialCommands();
+  checkFingerprint();
+refreshFeedbackTimeout();
+}
+
